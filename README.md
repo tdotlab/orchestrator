@@ -1,4 +1,4 @@
-# HermesOrchestrator
+# Orchestrator
 
 A small, zero-dependency Python foundation for **Planner + Implementer** model orchestration across different providers and reasoning budgets.
 
