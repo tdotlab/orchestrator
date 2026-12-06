@@ -1,0 +1,13 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hermes-orchestrator"
+version = "0.1.0"
+description = "Lightweight cross-provider planner/implementer orchestrator core with isolated context lanes and explicit cache visibility."
+requires-python = ">=3.11"
+dependencies = []
+
+[tool.setuptools.packages.find]
+include = ["orchestrator*"]
