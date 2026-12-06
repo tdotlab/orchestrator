@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 import json
 import os
 from pathlib import Path
+import shlex
 import sys
 import uuid
 from typing import Any, Callable, Iterable, Mapping
@@ -84,6 +85,18 @@ class HermesCheckout:
     def __post_init__(self) -> None:
         object.__setattr__(self, "hermes_root", Path(self.hermes_root).resolve())
         object.__setattr__(self, "hermes_home", Path(self.hermes_home).resolve())
+
+    @classmethod
+    def discover(cls, root: str | Path | None = None, home: str | Path | None = None, *, allow_default_home: bool = False) -> "HermesCheckout":
+        """Resolve explicit options, environment, then common Hermes locations."""
+        root = root or os.environ.get("HERMES_AGENT_ROOT")
+        home = home or os.environ.get("HERMES_HOME") or Path.home() / ".hermes"
+        if root is None:
+            candidates = [Path.home() / ".hermes" / "hermes-agent", Path.home() / "hermes-agent"]
+            root = next((p for p in candidates if (p / "tools" / "calls.py").is_file()), None)
+        if root is None:
+            raise FileNotFoundError("Hermes checkout not found; set HERMES_AGENT_ROOT or pass --hermes-root")
+        return cls.from_paths(root, home, allow_default_home=allow_default_home)
 
     @classmethod
     def from_paths(
@@ -230,6 +243,8 @@ class HermesToolRuntime:
 
             handle_call_fn = _handle_function_call
         self._handle_call_fn = handle_call_fn
+        self.results: list[ToolExecutionResult] = []
+        self.record_results = False
 
         raw_schemas = schemas_fn(
             enabled_toolsets=self.enabled_toolsets,
@@ -253,6 +268,8 @@ class HermesToolRuntime:
         """Invoke one Hermes tool synchronously and normalize its result."""
         call_id = f"hermes_{uuid.uuid4().hex[:12]}"
         try:
+            if name not in self.tool_names:
+                raise ValueError(f"Tool {name!r} is not enabled for this runtime")
             raw = self._handle_call_fn(
                 name,
                 dict(arguments or {}),
@@ -267,12 +284,15 @@ class HermesToolRuntime:
         except Exception as exc:
             output = json.dumps({"error": f"{type(exc).__name__}: {exc}"})
             is_err = True
-        return ToolExecutionResult(
+        result = ToolExecutionResult(
             call_id="",
             name=name,
             output=output,
             is_error=is_err,
         )
+        if self.record_results:
+            self.results.append(result)
+        return result
 
     def close(self) -> None:
         if not self.cleanup_on_close:
@@ -501,6 +521,11 @@ def resolve_hermes_role_runtime(
             login_hint="Connect a provider via Hermes login or home/.env in this isolated home.",
         )
 
+    if api_mode not in {"", "chat_completions", "anthropic_messages"}:
+        return RoleRuntimeStatus(role=role, spec=updated_spec, api_mode=api_mode,
+                                 base_url=base_url, source=source, ready=False,
+                                 error=f"Unsupported Hermes API mode: {api_mode}")
+
     has_key = callable(api_key) or bool(str(api_key or "").strip())
     if is_local_bridge and spec.model == "copilot-desktop":
         return RoleRuntimeStatus(
@@ -692,7 +717,7 @@ class DryRunScriptedAdapter:
                     ToolCall(
                         id="dry_imp_3",
                         name="terminal",
-                        arguments={"command": f"python3 -m unittest discover -s {self.workdir} -v"},
+                        arguments={"command": f"python3 -m unittest discover -s {shlex.quote(self.workdir)} -v"},
                     ),
                 ),
                 usage=UsageStats(input_tokens=prompt_tokens, output_tokens=40, cached_input_tokens=cached),
@@ -749,7 +774,7 @@ class DryRunScriptedAdapter:
                     ToolCall(
                         id="dry_imp_7",
                         name="terminal",
-                        arguments={"command": f"python3 -m unittest discover -s {self.workdir} -v"},
+                        arguments={"command": f"python3 -m unittest discover -s {shlex.quote(self.workdir)} -v"},
                     ),
                 ),
                 usage=UsageStats(input_tokens=prompt_tokens, output_tokens=40, cached_input_tokens=cached),
@@ -783,6 +808,7 @@ class HermesOrchestratorSetup:
     implementer_status: RoleRuntimeStatus
     terminal_backend: str
     dry_run: bool = False
+    workdir: str | None = None
 
     def close(self) -> None:
         self.tool_runtime.close()
@@ -836,10 +862,32 @@ def check_hermes_status(
     }
 
 
+def create_dry_run_workspace(runtime: HermesToolRuntime) -> str:
+    """Atomically reserve a new directory in the tool backend; never delete it."""
+    result = runtime.execute("terminal", {"command": 'mktemp -d "${TMPDIR:-/tmp}/hermes-orchestrator-XXXXXXXX"'})
+    if result.is_error:
+        raise RuntimeError(f"Could not create dry-run workspace: {result.output}")
+    try:
+        payload = json.loads(result.output)
+        workdir = payload["output"].strip()
+    except (ValueError, KeyError, TypeError, AttributeError) as exc:
+        raise RuntimeError("Could not parse dry-run workspace from terminal output") from exc
+    if not workdir.startswith("/") or "\n" in workdir or not workdir.rsplit("/", 1)[-1].startswith("hermes-orchestrator-"):
+        raise RuntimeError("Unexpected dry-run workspace path")
+    return workdir
+
+
+def dry_run_tools_verified(results: list[ToolExecutionResult]) -> bool:
+    expected = [("write_file", False), ("write_file", False), ("terminal", True),
+                ("patch", False), ("read_file", False), ("terminal", False)]
+    if [(r.name, r.is_error) for r in results] != expected:
+        return False
+    return "AssertionError" in results[2].output and "Ran 1 test" in results[-1].output and "OK" in results[-1].output
+
+
 def build_dry_run_setup(
     checkout: HermesCheckout,
     *,
-    workdir: str = "/workspace/_orch_dry_run",
     toolsets: Iterable[str] | None = None,
     on_event: Callable[[OrchestratorEvent], None] | None = None,
 ) -> HermesOrchestratorSetup:
@@ -848,6 +896,13 @@ def build_dry_run_setup(
     resolved_toolsets = list(toolsets) if toolsets is not None else cfg_bundle["toolsets"]
     tool_runtime = HermesToolRuntime(checkout, enabled_toolsets=resolved_toolsets)
 
+    missing = {"terminal", "read_file", "write_file", "patch"} - set(tool_runtime.tool_names)
+    if missing:
+        tool_runtime.close()
+        raise RuntimeError(f"Dry run requires enabled tools: {', '.join(sorted(missing))}")
+    workdir = create_dry_run_workspace(tool_runtime)
+    print(f"Dry-run workspace (retained): {workdir}", flush=True)
+    tool_runtime.record_results = True
     planner_spec = ModelSpec(provider="dryrun-planner", model="simulated-planner", reasoning_effort=ReasoningEffort.HIGH)
     implementer_spec = ModelSpec(
         provider="dryrun-implementer", model="simulated-implementer", reasoning_effort=ReasoningEffort.LOW
@@ -876,6 +931,7 @@ def build_dry_run_setup(
         implementer_status=RoleRuntimeStatus(role="implementer", spec=implementer_spec, api_mode="scripted", ready=True),
         terminal_backend=cfg_bundle["terminal_backend"],
         dry_run=True,
+        workdir=workdir,
     )
 
 

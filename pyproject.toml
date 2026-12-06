@@ -9,5 +9,8 @@ description = "Lightweight cross-provider planner/implementer orchestrator core 
 requires-python = ">=3.11"
 dependencies = []
 
+[project.scripts]
+hermes-orchestrator = "integrations.hermes_cli:main"
+
 [tool.setuptools.packages.find]
-include = ["orchestrator*"]
+include = ["orchestrator*", "integrations*"]

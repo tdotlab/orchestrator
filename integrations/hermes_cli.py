@@ -13,6 +13,7 @@ from integrations.hermes import (
     build_dry_run_setup,
     build_hermes_orchestrator,
     check_hermes_status,
+    dry_run_tools_verified,
 )
 from orchestrator.trace import format_event, format_turn_trace
 from orchestrator.types import OrchestrationStatus, OrchestratorEvent
@@ -46,15 +47,14 @@ def _print_status_report(status: dict) -> None:
 
 
 def _run_dry_run(checkout: HermesCheckout, toolsets: list[str] | None, keep_artifacts: bool) -> int:
-    workdir = "/workspace/_orch_dry_run"
     print("=== Hermes + Orchestrator Real-Tool Dry Run (Scripted Models, Real Hermes Sandbox) ===")
     setup = build_dry_run_setup(
         checkout,
-        workdir=workdir,
         toolsets=toolsets,
         on_event=lambda ev: print(f"  {format_event(ev)}"),
     )
     try:
+        workdir = setup.workdir
         print(f"Loaded tools ({len(setup.tool_runtime.tools)}): {', '.join(t.name for t in setup.tool_runtime.tools)}")
         print(f"Terminal backend: {setup.terminal_backend}")
         print("--- Running orchestrated turn ---")
@@ -63,14 +63,15 @@ def _run_dry_run(checkout: HermesCheckout, toolsets: list[str] | None, keep_arti
         )
         print("\n--- Final Summary ---")
         print(format_turn_trace(result))
+        if not dry_run_tools_verified(setup.tool_runtime.results):
+            print("ERROR: dry-run tool sequence failed verification", file=sys.stderr)
+            return 1
         if result.status is not OrchestrationStatus.SUCCEEDED:
             return 1
         if "Passed" not in result.response and "Verified" not in result.response:
             return 1
         return 0
     finally:
-        if not keep_artifacts:
-            setup.tool_runtime.execute("terminal", {"command": f"rm -rf {workdir}"})
         setup.close()
 
 
@@ -79,8 +80,8 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         prog="python -m integrations.hermes_cli",
         description="Run HermesOrchestrator wired into an isolated Hermes Agent checkout.",
     )
-    parser.add_argument("--hermes-root", required=True, help="Path to the hermes-agent checkout directory.")
-    parser.add_argument("--hermes-home", required=True, help="Path to the isolated HERMES_HOME directory.")
+    parser.add_argument("--hermes-root", help="Hermes checkout (or HERMES_AGENT_ROOT).")
+    parser.add_argument("--hermes-home", help="Hermes data home (or HERMES_HOME).")
     parser.add_argument("--allow-default-home", action="store_true", help="Explicitly allow ~/.hermes.")
     parser.add_argument("--status", action="store_true", help="Inspect tools, sandbox, and provider auth status.")
     parser.add_argument(
@@ -88,7 +89,7 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Run a full Planner->Implementer->Review cycle using REAL Hermes tools/Docker and scripted models.",
     )
-    parser.add_argument("--keep-artifacts", action="store_true", help="Keep /workspace/_orch_dry_run after --dry-run.")
+    parser.add_argument("--keep-artifacts", action="store_true", help="Deprecated: dry-run artifacts are always retained.")
     parser.add_argument("--toolsets", default=None, help="Comma-separated Hermes toolsets (default from config.yaml).")
     parser.add_argument("--planner-provider", default=None)
     parser.add_argument("--planner-model", default=None)
@@ -103,7 +104,7 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = _parse_args(argv)
-    checkout = HermesCheckout.from_paths(
+    checkout = HermesCheckout.discover(
         args.hermes_root,
         args.hermes_home,
         allow_default_home=args.allow_default_home,

@@ -26,6 +26,52 @@ $env:OPENAI_API_KEY="..."
 python -m examples.minimal_demo --live
 ```
 
+## Hermes bridge (experimental)
+
+The core remains independent of Hermes. The separately packaged `integrations` bridge
+runs as **a separate process**, not a Hermes `/model` option, plugin, or chat-session
+continuation. It uses Hermes internals, which can change; it does not reproduce the
+native agent loop, all Hermes tools, fallback chains, or every provider transport.
+Only direct OpenAI-compatible chat-completions and Anthropic Messages transports
+are implemented. In particular Codex app-server / Responses modes are not supported.
+A readiness report is not a live model test and a live turn can incur provider costs.
+
+Install using the *same Python environment as the existing Hermes installation*,
+so its dependencies and the checkout's Python modules are available:
+
+```sh
+# Termux / Linux, from this repository; replace with your Hermes Python if needed
+python -m pip install .
+export HERMES_AGENT_ROOT="$HOME/hermes-agent"  # directory containing tools/calls.py
+# HERMES_HOME may already identify the intended Hermes profile.
+hermes-orchestrator --allow-default-home --toolsets file,terminal --dry-run
+hermes-orchestrator --allow-default-home --status
+hermes-orchestrator --allow-default-home "Describe the task here"
+```
+
+If Hermes uses its own venv, use that venv's `python -m pip install .` and its
+`hermes-orchestrator` executable. No separate Hermes installation is created.
+`--hermes-root` and `--hermes-home` override `HERMES_AGENT_ROOT` and `HERMES_HOME`;
+without a root, `~/hermes-agent` and `~/.hermes/hermes-agent` are checked. The
+default home `~/.hermes` requires `--allow-default-home`; for a profile pass its
+existing `HERMES_HOME` or `--hermes-home`. Paths must already exist. Use an isolated
+home for experimentation if you do not want to use an existing profile's configuration.
+The bridge reads that home's Hermes config, including optional `orchestrator.planner`,
+`orchestrator.implementer`, `orchestrator.toolsets`, and `orchestrator.review_policy`;
+CLI flags can override model/provider/effort. Do not put credentials in commands.
+`--status` resolves providers through Hermes and may execute Hermes's provider setup or
+migration logic; it does not send an orchestrator model request.
+
+The dry run makes no model requests: scripted responses drive real Hermes file,
+patch and terminal tools. It needs a POSIX-like terminal with `mktemp` and `python3`,
+and file + terminal toolsets. It atomically creates a unique directory inside the
+**terminal backend's** temporary directory and prints its location. It never deletes
+it, including on failure; inspect and remove that exact directory manually when done.
+Local backend tools run with the invoking user's permissions; Docker/SSH paths belong
+to that backend and must be reachable by its file tools too. `--keep-artifacts` is a
+compatibility no-op because artifacts are always retained. Termux and phone behavior
+have not been verified by this project change.
+
 ## Plugging into an Existing Agent
 
 ```python
