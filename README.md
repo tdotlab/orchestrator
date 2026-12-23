@@ -9,7 +9,7 @@ A small, zero-dependency Python foundation for **Planner + Implementer** model o
   - `ImplementerEpisode` isolates noisy intermediate tool executions per task, passing only a compact `ImplementerReport` + orchestrator-recorded `ExecutionTelemetry` back to the planner.
 - **No Shared Cross-Provider Cache Assumptions:** Provider-specific reasoning state (such as Anthropic `thinking` blocks) stays strictly scoped to its originating provider and is stripped by other adapters.
 - **Adaptive Episode Continuation (`fresh` vs. `continue`):** When the planner steps back in, it can continue the active implementer episode (`ResumeMode.CONTINUE`) to keep the implementer's warm prefix cache when using the same model within `max_episode_tokens`, or start fresh (`ResumeMode.FRESH`).
-- **Built-in Guardrails:** Blocks mutating tools during planning/reviewing, recovers from malformed tool JSON or missing control calls, and enforces `max_planner_steps`, `max_implementer_steps`, and `max_review_rounds`.
+- **Built-in Guardrails:** Blocks mutating tools during planning/reviewing, recovers from malformed tool JSON or missing control calls, and enforces `max_planner_steps`, `max_implementer_steps`, and `max_review_rounds`. A reply that was cut off by its output limit, or a "done" without a single tool call, is not reported as success.
 
 ## Run the Demo & Tests
 
@@ -26,6 +26,8 @@ $env:OPENAI_API_KEY="..."
 python -m examples.minimal_demo --live
 ```
 
+`ModelSpec.max_output_tokens` is room for the visible answer; room for thinking is added by reasoning effort. Replies are not streamed, so the adapters wait up to 10 minutes for one (`timeout_s`).
+
 ## Hermes bridge (experimental)
 
 The core remains independent of Hermes. The separately packaged `integrations` bridge
@@ -37,12 +39,13 @@ are implemented. In particular Codex app-server / Responses modes are not suppor
 A readiness report is not a live model test and a live turn can incur provider costs.
 
 Install using the *same Python environment as the existing Hermes installation*,
-so its dependencies and the checkout's Python modules are available:
+so its dependencies and Hermes's own Python modules are available. Releases up to 0.19
+(`model_tools.py`) and newer ones (`tools/calls.py`) both work:
 
 ```sh
 # Termux / Linux, from this repository; replace with your Hermes Python if needed
 python -m pip install .
-export HERMES_AGENT_ROOT="$HOME/hermes-agent"  # directory containing tools/calls.py
+export HERMES_AGENT_ROOT="$HOME/hermes-agent"  # directory containing tools/calls.py or model_tools.py
 # HERMES_HOME may already identify the intended Hermes profile.
 hermes-orchestrator --allow-default-home --toolsets file,terminal --dry-run
 hermes-orchestrator --allow-default-home --status
@@ -61,6 +64,10 @@ The bridge reads that home's Hermes config, including optional `orchestrator.pla
 CLI flags can override model/provider/effort. Do not put credentials in commands.
 `--status` resolves providers through Hermes and may execute Hermes's provider setup or
 migration logic; it does not send an orchestrator model request.
+
+A live turn asks before it runs a command Hermes considers dangerous, as Hermes itself does,
+and your Hermes `approvals` settings apply. With nobody there to answer, such as a prompt
+piped in from a script, the command is refused.
 
 The dry run makes no model requests: scripted responses drive real Hermes file,
 patch and terminal tools. It needs a POSIX-like terminal with `mktemp` and `python3`,

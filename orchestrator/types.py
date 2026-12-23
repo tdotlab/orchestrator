@@ -64,6 +64,7 @@ class ModelSpec:
     model: str
     reasoning_effort: ReasoningEffort = ReasoningEffort.MEDIUM
     temperature: float | None = None
+    # Room for the visible answer. Room for thinking is added to it, by reasoning effort.
     max_output_tokens: int = 4096
 
     @property
