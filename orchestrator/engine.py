@@ -116,7 +116,10 @@ _REQUEST_USER_INPUT_TOOL = ToolDef(
 
 _ACCEPT_IMPLEMENTATION_TOOL = ToolDef(
     name="accept_implementation",
-    description="Accept the implementation and conclude the turn with a final response.",
+    description=(
+        "Accept the implementation and conclude the turn with a final response. "
+        "Only valid while reviewing an implementer report."
+    ),
     parameters={
         "type": "object",
         "properties": {
@@ -172,7 +175,17 @@ _CONTROL_TOOL_NAMES = {
 }
 
 
+_CUT_OFF_REASONS = {"length", "max_tokens", "model_context_window_exceeded"}
+
+
+def _was_cut_off(resp: CompletionResponse) -> bool:
+    return resp.stop_reason in _CUT_OFF_REASONS
+
+
 def _to_str_tuple(value: Any) -> tuple[str, ...]:
+    if isinstance(value, str):
+        # Models often send one check as a plain string; dropping it would skip the check.
+        return (value,) if value.strip() else ()
     if not isinstance(value, list):
         return ()
     return tuple(str(item) for item in value if str(item).strip())
@@ -437,19 +450,13 @@ class Orchestrator:
             raw_len,
         )
 
-    def _planner_tools(
-        self,
-        phase: Phase,
-        allow_submit_plan: bool,
-        allow_workspace_tools: bool = True,
-    ) -> tuple[ToolDef, ...]:
-        tools: list[ToolDef] = [t for t in self.tools.values() if t.read_only] if allow_workspace_tools else []
-        if allow_submit_plan:
-            tools.append(_SUBMIT_PLAN_TOOL)
-        tools.append(_REQUEST_USER_INPUT_TOOL)
-        if phase == Phase.REVIEWING:
-            tools.append(_ACCEPT_IMPLEMENTATION_TOOL)
-        return tuple(tools)
+    def _planner_tools(self, allow_workspace_tools: bool = True) -> tuple[ToolDef, ...]:
+        # The tool list comes before the conversation in the prompt, so a list that changed
+        # between planning and review would throw away the planner's cached prefix at every
+        # handoff. All control tools are always listed, and `_planner_loop` turns down the ones
+        # that do not apply yet. Only the last step of a phase drops the workspace tools.
+        tools = [t for t in self.tools.values() if t.read_only] if allow_workspace_tools else []
+        return (*tools, _SUBMIT_PLAN_TOOL, _REQUEST_USER_INPUT_TOOL, _ACCEPT_IMPLEMENTATION_TOOL)
 
     def _should_review(self, plan: PlanPacket, report: ImplementerReport) -> bool:
         policy = self.config.review_policy
@@ -463,6 +470,9 @@ class Orchestrator:
         if plan.require_review or report.protocol_recovered:
             return True
         if report.telemetry and report.telemetry.failed_tool_calls:
+            return True
+        if report.telemetry and report.telemetry.tool_calls_count == 0:
+            # "Done" from an implementer that never touched a tool: nothing happened.
             return True
         if plan.verification and not report.verification_summary.strip():
             return True
@@ -488,11 +498,7 @@ class Orchestrator:
         for step_idx in range(max_steps):
             is_final_step = max_steps >= 2 and step_idx == max_steps - 1
             allow_workspace_tools = not is_final_step
-            available_tools = self._planner_tools(
-                phase,
-                allow_submit_plan,
-                allow_workspace_tools=allow_workspace_tools,
-            )
+            available_tools = self._planner_tools(allow_workspace_tools=allow_workspace_tools)
             req = CompletionRequest(
                 spec=self.planner_spec,
                 system_prompt=self.planner_lane.system_prompt,
@@ -504,6 +510,25 @@ class Orchestrator:
 
             if not resp.tool_calls:
                 text = resp.content.strip()
+                if _was_cut_off(resp):
+                    self._emit(
+                        events,
+                        EventKind.PROTOCOL_RECOVERY,
+                        phase,
+                        {"reason": "planner_reply_cut_off", "stop_reason": resp.stop_reason},
+                    )
+                    self.planner_lane.append(
+                        Message(role="assistant", content=resp.content, provider_state=resp.provider_state)
+                    )
+                    self.planner_lane.mark_turn_anchor()
+                    note = (
+                        f"[The planner's reply was cut off ({resp.stop_reason}). "
+                        "Raise max_output_tokens or ask for less at once.]"
+                    )
+                    return _PlannerDecision(
+                        kind="limit_reached",
+                        response=f"{resp.content.rstrip()}\n\n{note}" if text else note,
+                    )
                 if not text:
                     if not nudged_empty:
                         nudged_empty = True
@@ -937,6 +962,23 @@ class Orchestrator:
 
             if not resp.tool_calls:
                 text = resp.content.strip()
+                if _was_cut_off(resp):
+                    self._emit(
+                        events,
+                        EventKind.PROTOCOL_RECOVERY,
+                        Phase.IMPLEMENTING,
+                        {"reason": "implementer_reply_cut_off", "stop_reason": resp.stop_reason},
+                    )
+                    episode.append(
+                        Message(role="assistant", content=resp.content, provider_state=resp.provider_state)
+                    )
+                    summary = f"Implementer reply was cut off ({resp.stop_reason}); the plan is not finished."
+                    return ImplementerReport(
+                        status=ImplementerStatus.BUDGET_EXHAUSTED,
+                        summary=f"{summary} Last words: {text[-500:]}" if text else summary,
+                        protocol_recovered=True,
+                        telemetry=make_telemetry(),
+                    )
                 if not text:
                     if not nudged_empty:
                         nudged_empty = True
@@ -1177,7 +1219,44 @@ class Orchestrator:
             telemetry=make_telemetry(),
         )
 
+    def _answer_open_calls(self) -> None:
+        """Give every unanswered tool call in the planner lane a result.
+
+        Providers refuse a history in which a call has none, so one turn that was interrupted
+        between the plan and its report would make every later turn of the session fail.
+        """
+        messages = self.planner_lane.messages
+        answered: set[str | None] = set()
+        for msg in reversed(messages):
+            if msg.role == "tool":
+                answered.add(msg.tool_call_id)
+                continue
+            for tc in msg.tool_calls:
+                if tc.id not in answered:
+                    self.planner_lane.append(
+                        Message(
+                            role="tool",
+                            tool_call_id=tc.id,
+                            tool_name=tc.name,
+                            content=(
+                                "This call was interrupted before it reported back. "
+                                "Part of the work may have been done; check the workspace."
+                            ),
+                            is_error=True,
+                        )
+                    )
+            break
+
     def run_turn(self, user_message: str) -> TurnResult:
+        if not user_message.strip():
+            raise ValueError("user_message must not be empty.")
+        try:
+            return self._run_turn(user_message)
+        except BaseException:
+            self._answer_open_calls()
+            raise
+
+    def _run_turn(self, user_message: str) -> TurnResult:
         events: list[OrchestratorEvent] = []
         turn_usage = UsageLedger()
         plans: list[PlanPacket] = []

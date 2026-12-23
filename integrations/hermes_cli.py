@@ -104,11 +104,16 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = _parse_args(argv)
-    checkout = HermesCheckout.discover(
-        args.hermes_root,
-        args.hermes_home,
-        allow_default_home=args.allow_default_home,
-    )
+    try:
+        checkout = HermesCheckout.discover(
+            args.hermes_root,
+            args.hermes_home,
+            allow_default_home=args.allow_default_home,
+        )
+    except (FileNotFoundError, ValueError) as exc:
+        hint = " Pass --allow-default-home to use it." if "allow_default_home" in str(exc) else ""
+        print(f"ERROR: {exc}{hint}", file=sys.stderr)
+        return 2
     toolsets = [t.strip() for t in args.toolsets.split(",") if t.strip()] if args.toolsets else None
 
     if args.status:
@@ -165,6 +170,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if prompt_text:
             result = setup.orchestrator.run_turn(prompt_text)
             print("\n" + format_turn_trace(result))
+            print(f"\n{result.response}")
             return 0 if result.status in {OrchestrationStatus.SUCCEEDED, OrchestrationStatus.NEEDS_USER_INPUT} else 1
 
         print("Interactive HermesOrchestrator session (type 'exit' or Ctrl+C to quit).")
@@ -177,14 +183,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         while True:
             try:
                 user_line = input("\nyou> ").strip()
-            except EOFError:
+            except (EOFError, KeyboardInterrupt):
+                print()
                 break
             if not user_line:
                 continue
             if user_line.lower() in {"exit", "quit", "/exit", "/quit"}:
                 break
-            result = setup.orchestrator.run_turn(user_line)
+            try:
+                result = setup.orchestrator.run_turn(user_line)
+            except KeyboardInterrupt:
+                print("\nInterrupted. Work already done stays; type 'exit' to quit.")
+                continue
             print("\n" + format_turn_trace(result))
+            print(f"\n{result.response}")
         return 0
     finally:
         setup.close()

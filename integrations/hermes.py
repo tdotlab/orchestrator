@@ -8,6 +8,7 @@ explicit ``HERMES_HOME`` so we never accidentally touch the host user's ``~/.her
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import importlib
 import json
 import os
 from pathlib import Path
@@ -18,6 +19,7 @@ from typing import Any, Callable, Iterable, Mapping
 
 from orchestrator.engine import Orchestrator
 from orchestrator.providers import (
+    DEFAULT_TIMEOUT_S,
     AnthropicMessagesAdapter,
     CompletionRequest,
     CompletionResponse,
@@ -40,6 +42,7 @@ from orchestrator.types import (
 
 # Tools intercepted directly by Hermes's native AIAgent loop rather than tools.calls.
 _HERMES_INTERNAL_LOOP_TOOLS = frozenset({
+    "todo",
     "todo_list",
     "memory",
     "session_search",
@@ -59,6 +62,7 @@ _HERMES_READ_ONLY_TOOLS = frozenset({
 
 _EFFORT_MAP: dict[str, ReasoningEffort] = {
     "none": ReasoningEffort.NONE,
+    "minimal": ReasoningEffort.LOW,
     "low": ReasoningEffort.LOW,
     "medium": ReasoningEffort.MEDIUM,
     "med": ReasoningEffort.MEDIUM,
@@ -73,6 +77,45 @@ _REVIEW_POLICY_MAP: dict[str, ReviewPolicy] = {
     "smart": ReviewPolicy.SMART,
     "always": ReviewPolicy.ALWAYS,
 }
+
+
+# Where Hermes keeps its tool dispatcher: newer releases, then releases up to 0.19.
+_HERMES_DISPATCHERS = (Path("tools") / "calls.py", Path("model_tools.py"))
+
+
+def _looks_like_hermes(root: Path) -> bool:
+    return any((root / marker).is_file() for marker in _HERMES_DISPATCHERS)
+
+
+def _hermes_function(name: str, *modules: str) -> Callable[..., Any]:
+    """Import ``name`` from the first of ``modules`` this Hermes release has."""
+    missing: ModuleNotFoundError | None = None
+    for module in modules:
+        try:
+            return getattr(importlib.import_module(module), name)
+        except ModuleNotFoundError as exc:
+            if exc.name not in (module, module.split(".")[0]):
+                raise  # The module is there; something it needs is not installed.
+            missing = exc
+    raise RuntimeError(f"This Hermes release has no {name} in {' or '.join(modules)}") from missing
+
+
+def _as_list(value: Any) -> list[str]:
+    """Read a config value that may be a YAML list or one comma-separated string."""
+    items = value.split(",") if isinstance(value, str) else (value or [])
+    return [str(item).strip() for item in items if str(item).strip()]
+
+
+def require_command_approval() -> None:
+    """Have Hermes ask before it runs a command it considers dangerous.
+
+    Hermes only asks when it knows a person is at the terminal; from a plain Python process it
+    approves everything. Its own ``approvals`` settings still decide what counts, and with no one
+    there to answer (input piped in or closed) the command is refused.
+    """
+    contexts = ("HERMES_GATEWAY_SESSION", "HERMES_EXEC_ASK", "HERMES_CRON_SESSION")
+    if not any(os.environ.get(name) for name in contexts):
+        os.environ["HERMES_INTERACTIVE"] = "1"
 
 
 @dataclass(frozen=True)
@@ -93,7 +136,7 @@ class HermesCheckout:
         home = home or os.environ.get("HERMES_HOME") or Path.home() / ".hermes"
         if root is None:
             candidates = [Path.home() / ".hermes" / "hermes-agent", Path.home() / "hermes-agent"]
-            root = next((p for p in candidates if (p / "tools" / "calls.py").is_file()), None)
+            root = next((p for p in candidates if _looks_like_hermes(p)), None)
         if root is None:
             raise FileNotFoundError("Hermes checkout not found; set HERMES_AGENT_ROOT or pass --hermes-root")
         return cls.from_paths(root, home, allow_default_home=allow_default_home)
@@ -110,7 +153,7 @@ class HermesCheckout:
         home = Path(hermes_home).resolve()
         if not root.is_dir():
             raise FileNotFoundError(f"Hermes root directory not found: {root}")
-        if not (root / "tools" / "calls.py").is_file():
+        if not _looks_like_hermes(root):
             raise FileNotFoundError(f"Directory does not look like a Hermes checkout: {root}")
         default_home = (Path.home() / ".hermes").resolve()
         if home == default_home and not allow_default_home:
@@ -235,13 +278,9 @@ class HermesToolRuntime:
 
         self.checkout.activate()
         if schemas_fn is None:
-            from tools.schemas import get_tool_definitions as _get_tool_definitions
-
-            schemas_fn = _get_tool_definitions
+            schemas_fn = _hermes_function("get_tool_definitions", "tools.schemas", "model_tools")
         if handle_call_fn is None:
-            from tools.calls import handle_function_call as _handle_function_call
-
-            handle_call_fn = _handle_function_call
+            handle_call_fn = _hermes_function("handle_function_call", "tools.calls", "model_tools")
         self._handle_call_fn = handle_call_fn
         self.results: list[ToolExecutionResult] = []
         self.record_results = False
@@ -298,8 +337,9 @@ class HermesToolRuntime:
         if not self.cleanup_on_close:
             return
         try:
-            from terminal_backends.lifecycle import cleanup_vm
-
+            cleanup_vm = _hermes_function(
+                "cleanup_vm", "terminal_backends.lifecycle", "tools.terminal_tool"
+            )
             cleanup_vm(self.task_id)
         except Exception:
             pass
@@ -324,7 +364,7 @@ class RoleRuntimeStatus:
 class _HermesResolvedEndpointAdapter:
     """Adapts a Hermes ``resolve_runtime_provider`` result to ``ModelAdapter``."""
 
-    def __init__(self, status: RoleRuntimeStatus, timeout_s: float = 90.0) -> None:
+    def __init__(self, status: RoleRuntimeStatus, timeout_s: float = DEFAULT_TIMEOUT_S) -> None:
         self.status = status
         self.timeout_s = timeout_s
 
@@ -418,7 +458,7 @@ def load_orchestrator_config_from_hermes(checkout: HermesCheckout) -> dict[str, 
     platform_toolsets = (
         full_cfg.get("platform_toolsets") if isinstance(full_cfg.get("platform_toolsets"), Mapping) else {}
     )
-    default_toolsets = list(platform_toolsets.get("cli") or ["file", "terminal"])
+    default_toolsets = _as_list(platform_toolsets.get("cli")) or ["file", "terminal"]
 
     planner_raw = orch_cfg.get("planner") if isinstance(orch_cfg.get("planner"), Mapping) else {}
     implementer_raw = orch_cfg.get("implementer") if isinstance(orch_cfg.get("implementer"), Mapping) else {}
@@ -442,14 +482,14 @@ def load_orchestrator_config_from_hermes(checkout: HermesCheckout) -> dict[str, 
         review_policy=parse_review_policy(orch_cfg.get("review_policy"), ReviewPolicy.SMART),
         max_planner_steps=int(orch_cfg.get("max_planner_steps") or 8),
         max_implementer_steps=int(orch_cfg.get("max_implementer_steps") or 15),
-        max_review_rounds=int(orch_cfg.get("max_review_rounds") or 3),
+        max_review_rounds=int(orch_cfg["max_review_rounds"]) if orch_cfg.get("max_review_rounds") is not None else 3,
         max_tool_output_chars=int(orch_cfg.get("max_tool_output_chars") or 12000),
         max_episode_tokens=int(orch_cfg.get("max_episode_tokens") or 24000),
         max_retries=int(orch_cfg["max_retries"]) if "max_retries" in orch_cfg else 3,
         retry_base_delay_s=float(orch_cfg["retry_base_delay_s"]) if "retry_base_delay_s" in orch_cfg else 1.0,
         retry_max_delay_s=float(orch_cfg["retry_max_delay_s"]) if "retry_max_delay_s" in orch_cfg else 20.0,
     )
-    toolsets = list(orch_cfg.get("toolsets") or default_toolsets)
+    toolsets = _as_list(orch_cfg.get("toolsets")) or default_toolsets
     terminal_cfg = full_cfg.get("terminal") if isinstance(full_cfg.get("terminal"), Mapping) else {}
     return {
         "full_config": full_cfg,
@@ -712,12 +752,14 @@ class DryRunScriptedAdapter:
                 stop_reason="tool_use",
             )
         if self._implementer_calls == 3:
+            # -B: the patch below keeps the file the same size, and within the same second Python
+            # would trust the cached bytecode and test the old code again.
             return CompletionResponse(
                 tool_calls=(
                     ToolCall(
                         id="dry_imp_3",
                         name="terminal",
-                        arguments={"command": f"python3 -m unittest discover -s {shlex.quote(self.workdir)} -v"},
+                        arguments={"command": f"python3 -B -m unittest discover -s {shlex.quote(self.workdir)} -v"},
                     ),
                 ),
                 usage=UsageStats(input_tokens=prompt_tokens, output_tokens=40, cached_input_tokens=cached),
@@ -774,7 +816,7 @@ class DryRunScriptedAdapter:
                     ToolCall(
                         id="dry_imp_7",
                         name="terminal",
-                        arguments={"command": f"python3 -m unittest discover -s {shlex.quote(self.workdir)} -v"},
+                        arguments={"command": f"python3 -B -m unittest discover -s {shlex.quote(self.workdir)} -v"},
                     ),
                 ),
                 usage=UsageStats(input_tokens=prompt_tokens, output_tokens=40, cached_input_tokens=cached),
@@ -989,6 +1031,7 @@ def build_hermes_orchestrator(
             implementer_system_prompt=orch_cfg.implementer_system_prompt,
         )
 
+    require_command_approval()
     tool_runtime = HermesToolRuntime(checkout, enabled_toolsets=status["toolsets"])
     p_adapter = _HermesResolvedEndpointAdapter(planner_status)
     i_adapter = _HermesResolvedEndpointAdapter(implementer_status)

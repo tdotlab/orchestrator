@@ -2,12 +2,16 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import copy
 from email.utils import parsedate_to_datetime
+import http.client
 import json
+import re
 import time
 from typing import Any, Callable, Mapping, Protocol
 import urllib.error
 import urllib.request
+import uuid
 
 from orchestrator.types import (
     Message,
@@ -88,7 +92,34 @@ class ProviderRouter:
         return adapter.complete(request)
 
 
-_RETRYABLE_STATUS_CODES = {408, 429, 500, 502, 503, 504}
+# 529 is Anthropic's "overloaded".
+_RETRYABLE_STATUS_CODES = {408, 429, 500, 502, 503, 504, 529}
+
+# Replies are not streamed, so nothing arrives until the model has finished thinking.
+# A short limit gives up on a slow reply that is still billed, and then pays for a retry.
+DEFAULT_TIMEOUT_S = 600.0
+
+# Room for thinking on top of ModelSpec.max_output_tokens. Providers count thinking against
+# the output limit, so without it a long think leaves nothing for the answer or the plan.
+_THINKING_HEADROOM: dict[ReasoningEffort, int] = {
+    ReasoningEffort.NONE: 0,
+    ReasoningEffort.LOW: 1024,
+    ReasoningEffort.MEDIUM: 4096,
+    ReasoningEffort.HIGH: 10000,
+    ReasoningEffort.MAX: 24000,
+}
+
+_REFUSAL_REASONS = {"refusal", "content_filter"}
+
+
+class _NoRedirects(urllib.request.HTTPRedirectHandler):
+    """urllib repeats a redirected POST as a GET and sends the API key along, even to another host."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[no-untyped-def]
+        return None
+
+
+_OPENER = urllib.request.build_opener(_NoRedirects)
 
 
 def _parse_retry_after(header_value: str | None) -> float | None:
@@ -122,8 +153,8 @@ def _http_post_json(
     req = urllib.request.Request(url, data=body, headers=headers, method="POST")
     t0 = time.perf_counter()
     try:
-        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-            raw = resp.read().decode("utf-8")
+        with _OPENER.open(req, timeout=timeout_s) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
     except urllib.error.HTTPError as exc:
         err_body = ""
         try:
@@ -138,21 +169,54 @@ def _http_post_json(
             retryable=exc.code in _RETRYABLE_STATUS_CODES,
             retry_after_s=_parse_retry_after(retry_after_header),
         ) from exc
-    except (urllib.error.URLError, TimeoutError) as exc:
+    except (OSError, http.client.HTTPException) as exc:
+        # OSError covers URLError, timeouts and a connection dropped halfway through a reply.
         raise ProviderError(
             provider=provider,
-            message=f"Network error: {exc}",
+            message=f"Network error: {exc or type(exc).__name__}",
             retryable=True,
         ) from exc
     latency_ms = (time.perf_counter() - t0) * 1000.0
     try:
-        return json.loads(raw), latency_ms
+        data = json.loads(raw)
     except json.JSONDecodeError as exc:
         raise ProviderError(
             provider=provider,
             message=f"Invalid JSON response: {exc}",
             retryable=False,
         ) from exc
+    if not isinstance(data, dict):
+        raise ProviderError(
+            provider=provider,
+            message=f"Expected a JSON object, got {type(data).__name__}.",
+            retryable=False,
+        )
+    return data, latency_ms
+
+
+def _raise_error_body(provider: str, data: dict[str, Any]) -> None:
+    """Some gateways (OpenRouter among them) answer HTTP 200 with the failure in the body."""
+    error = data.get("error")
+    if not error:
+        return
+    detail = error if isinstance(error, dict) else {"message": str(error)}
+    raw_code = detail.get("code")
+    code = int(raw_code) if str(raw_code).isdigit() else None
+    raise ProviderError(
+        provider=provider,
+        message=str(detail.get("message") or error),
+        status_code=code,
+        retryable=code in _RETRYABLE_STATUS_CODES,
+    )
+
+
+def _raise_refusal(provider: str, stop_reason: str) -> None:
+    if stop_reason in _REFUSAL_REASONS:
+        raise ProviderError(
+            provider=provider,
+            message=f"The model declined this request (stop reason: {stop_reason}).",
+            retryable=False,
+        )
 
 
 class OpenAICompatibleAdapter:
@@ -163,7 +227,7 @@ class OpenAICompatibleAdapter:
         api_key: str = "",
         base_url: str = "https://api.openai.com/v1",
         provider_name: str = "openai",
-        timeout_s: float = 60.0,
+        timeout_s: float = DEFAULT_TIMEOUT_S,
         extra_headers: Mapping[str, str] | None = None,
     ) -> None:
         self.api_key = api_key
@@ -171,6 +235,16 @@ class OpenAICompatibleAdapter:
         self.provider_name = provider_name
         self.timeout_s = timeout_s
         self.extra_headers = dict(extra_headers or {})
+
+    @staticmethod
+    def _wire_arguments(tc: ToolCall) -> str:
+        # Several compatible servers parse the arguments in the history and refuse the whole
+        # request when they are broken. The tool result already says what was wrong with them.
+        if tc.parse_error:
+            return "{}"
+        if tc.raw_arguments and tc.raw_arguments.strip():
+            return tc.raw_arguments
+        return json.dumps(tc.arguments)
 
     def build_payload(self, request: CompletionRequest) -> dict[str, Any]:
         wire_messages: list[dict[str, Any]] = [
@@ -191,11 +265,7 @@ class OpenAICompatibleAdapter:
                             "type": "function",
                             "function": {
                                 "name": tc.name,
-                                "arguments": (
-                                    tc.raw_arguments
-                                    if tc.raw_arguments is not None
-                                    else json.dumps(tc.arguments)
-                                ),
+                                "arguments": self._wire_arguments(tc),
                             },
                         }
                         for tc in msg.tool_calls
@@ -221,7 +291,9 @@ class OpenAICompatibleAdapter:
         payload: dict[str, Any] = {
             "model": request.spec.model,
             "messages": wire_messages,
-            "max_completion_tokens": request.spec.max_output_tokens,
+            "max_completion_tokens": (
+                request.spec.max_output_tokens + _THINKING_HEADROOM[request.spec.reasoning_effort]
+            ),
         }
         if request.spec.temperature is not None:
             payload["temperature"] = request.spec.temperature
@@ -253,6 +325,7 @@ class OpenAICompatibleAdapter:
         spec: ModelSpec,
         latency_ms: float = 0.0,
     ) -> CompletionResponse:
+        _raise_error_body(self.provider_name, data)
         choices = data.get("choices") or []
         if not choices:
             raise ProviderError(
@@ -261,6 +334,8 @@ class OpenAICompatibleAdapter:
                 retryable=False,
             )
         choice = choices[0]
+        stop_reason = str(choice.get("finish_reason") or "stop")
+        _raise_refusal(self.provider_name, stop_reason)
         message = choice.get("message") or {}
 
         raw_content = message.get("content")
@@ -306,7 +381,8 @@ class OpenAICompatibleAdapter:
 
             parsed_tool_calls.append(
                 ToolCall(
-                    id=str(raw_tc.get("id") or ""),
+                    # Some compatible servers send no id; two blank ones would collide.
+                    id=str(raw_tc.get("id") or f"call_{uuid.uuid4().hex[:12]}"),
                     name=str(fn.get("name") or ""),
                     arguments=args,
                     raw_arguments=raw_args_str,
@@ -330,7 +406,7 @@ class OpenAICompatibleAdapter:
             tool_calls=tuple(parsed_tool_calls),
             usage=usage,
             provider_state=None,
-            stop_reason=str(choice.get("finish_reason") or "stop"),
+            stop_reason=stop_reason,
         )
 
     def complete(self, request: CompletionRequest) -> CompletionResponse:
@@ -350,12 +426,21 @@ class OpenAICompatibleAdapter:
         return self.parse_response(data, request.spec, latency_ms=latency_ms)
 
 
-_ANTHROPIC_THINKING_BUDGETS: dict[ReasoningEffort, int] = {
-    ReasoningEffort.LOW: 1024,
-    ReasoningEffort.MEDIUM: 4096,
-    ReasoningEffort.HIGH: 10000,
-    ReasoningEffort.MAX: 24000,
-}
+# Claude models up to 4.6 take a fixed thinking budget. Every later one answers it with an
+# error, takes `adaptive` thinking plus an effort level instead, and refuses a temperature.
+_CLAUDE_VERSION = re.compile(
+    r"claude-(?:(?:opus|sonnet|haiku)-)?(\d{1,2})(?:[-.](\d{1,2}))?(?!\d)", re.IGNORECASE
+)
+
+
+def _takes_thinking_budget(model: str) -> bool:
+    match = _CLAUDE_VERSION.search(model)
+    if match is None:
+        return False
+    return (int(match.group(1)), int(match.group(2) or 0)) <= (4, 6)
+
+
+_THINKING_TYPES = ("thinking", "redacted_thinking")
 
 
 class AnthropicMessagesAdapter:
@@ -366,7 +451,7 @@ class AnthropicMessagesAdapter:
         api_key: str = "",
         base_url: str = "https://api.anthropic.com/v1",
         anthropic_version: str = "2023-06-01",
-        timeout_s: float = 60.0,
+        timeout_s: float = DEFAULT_TIMEOUT_S,
     ) -> None:
         self.api_key = api_key
         self.base_url = base_url.rstrip("/")
@@ -418,7 +503,11 @@ class AnthropicMessagesAdapter:
                 continue
 
             if msg.role in ("user", "system"):
-                blocks: list[dict[str, Any]] = [{"type": "text", "text": msg.content or ""}]
+                if not msg.content.strip():
+                    # The API refuses blank text blocks.
+                    idx += 1
+                    continue
+                blocks: list[dict[str, Any]] = [{"type": "text", "text": msg.content}]
                 if idx in selected_breakpoints:
                     blocks[-1]["cache_control"] = {"type": "ephemeral"}
                 if wire_messages and wire_messages[-1]["role"] == "user":
@@ -435,47 +524,58 @@ class AnthropicMessagesAdapter:
                     and msg.provider_state.get("provider") == "anthropic"
                     and isinstance(msg.provider_state.get("thinking_blocks"), list)
                 ):
-                    for tb in msg.provider_state["thinking_blocks"]:
-                        if isinstance(tb, dict):
-                            blocks.append(dict(tb))
+                    # The API checks that thinking comes back unchanged and in its place, so a
+                    # reply that mixed it with text or tool calls is replayed as it arrived.
+                    replay = msg.provider_state.get("content_blocks")
+                    if isinstance(replay, list):
+                        blocks = copy.deepcopy(replay)
+                    else:
+                        blocks = [
+                            dict(tb)
+                            for tb in msg.provider_state["thinking_blocks"]
+                            if isinstance(tb, dict)
+                        ]
 
-                if msg.content:
-                    blocks.append({"type": "text", "text": msg.content})
+                if not any(b.get("type") not in _THINKING_TYPES for b in blocks):
+                    if msg.content:
+                        blocks.append({"type": "text", "text": msg.content})
+                    for tc in msg.tool_calls:
+                        blocks.append(
+                            {
+                                "type": "tool_use",
+                                "id": tc.id,
+                                "name": tc.name,
+                                "input": tc.arguments,
+                            }
+                        )
 
-                for tc in msg.tool_calls:
-                    blocks.append(
-                        {
-                            "type": "tool_use",
-                            "id": tc.id,
-                            "name": tc.name,
-                            "input": tc.arguments,
-                        }
-                    )
-
-                if not blocks:
-                    blocks.append({"type": "text", "text": ""})
-
+                # Thinking cannot carry a cache marker, and a turn with nothing but thinking (or
+                # nothing at all) is refused, so an empty reply is left out of the request.
+                visible = [b for b in blocks if b.get("type") not in _THINKING_TYPES]
+                if not visible:
+                    idx += 1
+                    continue
                 if idx in selected_breakpoints:
-                    # Prefer placing cache_control on the last non-thinking block if possible.
-                    target = blocks[-1]
-                    for b in reversed(blocks):
-                        if b.get("type") not in ("thinking", "redacted_thinking"):
-                            target = b
-                            break
-                    target["cache_control"] = {"type": "ephemeral"}
+                    visible[-1]["cache_control"] = {"type": "ephemeral"}
 
-                wire_messages.append({"role": "assistant", "content": blocks})
+                if wire_messages and wire_messages[-1]["role"] == "assistant":
+                    wire_messages[-1]["content"].extend(blocks)
+                else:
+                    wire_messages.append({"role": "assistant", "content": blocks})
                 idx += 1
                 continue
 
             idx += 1
 
-        max_tokens = request.spec.max_output_tokens
+        effort = request.spec.reasoning_effort
+        budget = _THINKING_HEADROOM[effort]
+        max_tokens = request.spec.max_output_tokens + budget
+        fixed_budget = _takes_thinking_budget(request.spec.model)
         thinking_config: dict[str, Any] | None = None
-        if request.spec.reasoning_effort != ReasoningEffort.NONE:
-            budget = _ANTHROPIC_THINKING_BUDGETS[request.spec.reasoning_effort]
-            max_tokens = max(max_tokens, budget + 1024)
-            thinking_config = {"type": "enabled", "budget_tokens": budget}
+        if effort != ReasoningEffort.NONE:
+            thinking_config = (
+                {"type": "enabled", "budget_tokens": budget} if fixed_budget else {"type": "adaptive"}
+            )
 
         payload: dict[str, Any] = {
             "model": request.spec.model,
@@ -485,7 +585,9 @@ class AnthropicMessagesAdapter:
         }
         if thinking_config is not None:
             payload["thinking"] = thinking_config
-        elif request.spec.temperature is not None:
+            if not fixed_budget:
+                payload["output_config"] = {"effort": effort.value}
+        elif request.spec.temperature is not None and fixed_budget:
             payload["temperature"] = request.spec.temperature
 
         if request.tools:
@@ -508,19 +610,20 @@ class AnthropicMessagesAdapter:
         spec: ModelSpec,
         latency_ms: float = 0.0,
     ) -> CompletionResponse:
-        content_blocks = data.get("content") or []
+        _raise_error_body("anthropic", data)
+        stop_reason = str(data.get("stop_reason") or "end_turn")
+        _raise_refusal("anthropic", stop_reason)
+        content_blocks = [b for b in data.get("content") or [] if isinstance(b, dict)]
         text_parts: list[str] = []
         tool_calls: list[ToolCall] = []
         thinking_blocks: list[dict[str, Any]] = []
         thinking_chars = 0
 
-        for block in content_blocks:
-            if not isinstance(block, dict):
-                continue
+        for position, block in enumerate(content_blocks, start=1):
             btype = block.get("type")
             if btype == "text":
                 text_parts.append(str(block.get("text") or ""))
-            elif btype in ("thinking", "redacted_thinking"):
+            elif btype in _THINKING_TYPES:
                 thinking_blocks.append(block)
                 thinking_chars += len(str(block.get("thinking") or ""))
             elif btype == "tool_use":
@@ -533,6 +636,9 @@ class AnthropicMessagesAdapter:
                     args = {}
                     parse_err = f"Expected dict input for Anthropic tool_use, got {type(raw_input).__name__}."
                     raw_str = str(raw_input)
+                if stop_reason == "max_tokens" and position == len(content_blocks):
+                    # Cut off mid-call: what arrived can parse and still be half a file.
+                    parse_err = "The reply was cut off by the output limit before this call was complete."
                 tool_calls.append(
                     ToolCall(
                         id=str(block.get("id") or ""),
@@ -550,11 +656,18 @@ class AnthropicMessagesAdapter:
         total_in = raw_in + cache_read + cache_create
         reasoning_tokens = int(usage_raw.get("reasoning_tokens") or (thinking_chars // 4))
 
-        provider_state = (
-            {"provider": "anthropic", "thinking_blocks": thinking_blocks}
-            if thinking_blocks
-            else None
-        )
+        provider_state = None
+        if thinking_blocks:
+            replay = [
+                {**b, "input": {}} if b.get("type") == "tool_use" and not isinstance(b.get("input"), dict) else b
+                for b in content_blocks
+                if b.get("type") != "text" or b.get("text")
+            ]
+            provider_state = {
+                "provider": "anthropic",
+                "thinking_blocks": thinking_blocks,
+                "content_blocks": replay,
+            }
 
         return CompletionResponse(
             content="".join(text_parts),
@@ -567,7 +680,7 @@ class AnthropicMessagesAdapter:
                 latency_ms=latency_ms,
             ),
             provider_state=provider_state,
-            stop_reason=str(data.get("stop_reason") or "end_turn"),
+            stop_reason=stop_reason,
         )
 
     def complete(self, request: CompletionRequest) -> CompletionResponse:
