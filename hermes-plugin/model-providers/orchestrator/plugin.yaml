@@ -1,0 +1,4 @@
+name: orchestrator-provider
+kind: model-provider
+version: 0.1.0
+description: Picker entry that plans with one model and executes with another (prototype)

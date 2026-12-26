@@ -28,6 +28,11 @@ python -m examples.minimal_demo --live
 
 `ModelSpec.max_output_tokens` is room for the visible answer; room for thinking is added by reasoning effort. Replies are not streamed, so the adapters wait up to 10 minutes for one (`timeout_s`).
 
+## Hermes
+
+[`hermes-plugin/`](hermes-plugin/README.md) is a prototype that puts Orchestrator in Hermes's
+model picker. The older command-line bridge below is separate.
+
 ## Hermes bridge (experimental)
 
 The core remains independent of Hermes. The separately packaged `integrations` bridge
